@@ -634,7 +634,12 @@ SELECT
     ) AS "tokenInformation"
 FROM users
 WHERE role = 'customer'
-  AND (customer_id = $1 OR ('CUS' || LPAD(id::text, 3, '0')) = $1);
+  AND (
+    customer_id = $1 
+    OR ('CUS' || LPAD(id::text, 3, '0')) = $1 
+    OR ('CUST-' || LPAD(id::text, 4, '0')) = $1
+    OR id = $2
+  );
 `;
 
 // Assign a generated customer_id string to a user row
@@ -1025,7 +1030,13 @@ SELECT
         END
     ) AS "tokenInformation"
 FROM users u
-WHERE (u.merchant_id = $1 OR ('MER' || LPAD(u.id::text, 3, '0')) = $1) AND u.role = 'merchant';
+WHERE (
+    u.merchant_id = $1 
+    OR ('MER' || LPAD(u.id::text, 3, '0')) = $1 
+    OR ('MRCH-' || LPAD(u.id::text, 4, '0')) = $1
+    OR u.id = $2
+  ) 
+  AND u.role = 'merchant';
 `;
 
 export const updateMerchantStatusV2Query = `
@@ -1394,7 +1405,7 @@ CREATE TABLE IF NOT EXISTS token_transfers (
 export const getAdminTokensDashboardStatsQuery = `
 SELECT 
     COUNT(*)::INT AS "totalTokens",
-    COUNT(*) FILTER (WHERE status = 'active')::INT AS "activeTokens",
+    COUNT(*) FILTER (WHERE status IN ('active', 'available'))::INT AS "activeTokens",
     COUNT(*) FILTER (WHERE status = 'lost')::INT AS "lostStolenTokens",
     COUNT(*) FILTER (WHERE status = 'used' OR status = 'redeemed')::INT AS "redeemedTokens",
     COALESCE(SUM(denomination) FILTER (WHERE status != 'burnt' AND status != 'used'), 0)::NUMERIC AS "totalValue",
@@ -1441,11 +1452,11 @@ JOIN users u ON u.id = t.owner_id
 WHERE ($1::TEXT IS NULL OR ('TO' || t.owner_id || RIGHT(t.id::text, 4)) ILIKE $1 OR t.token_uid ILIKE $1 OR u.full_name ILIKE $1)
   AND ($2::TEXT IS NULL OR u.role = $2)
   AND ($3::TEXT IS NULL OR 
-       ($3 = 'Active' AND t.status = 'active') OR 
-       ($3 = 'Lost/Stolen' AND t.status = 'lost') OR 
-       ($3 = 'Burned' AND t.status = 'burnt') OR
-       ($3 = 'Redeemed' AND t.status = 'used') OR
-       ($3 = 'Used' AND t.status = 'used')
+       (LOWER($3) IN ('available') AND t.status = 'available') OR
+       (LOWER($3) IN ('active') AND t.status = 'active') OR 
+       (LOWER($3) IN ('lost', 'stolen', 'lost/stolen') AND t.status = 'lost') OR 
+       (LOWER($3) IN ('burnt', 'burned') AND t.status = 'burnt') OR
+       (LOWER($3) IN ('used', 'redeemed') AND t.status = 'used')
       )
 ORDER BY t.created_at DESC;
 `;

@@ -10,9 +10,37 @@ import {
     verifyTokenData,
     completeTokenTransaction,
     disputeTokenTransaction,
-    getSettlementData,
-    submitReview
+    submitReview,
+    restockFuelData,
+    createRestockRequest
 } from "../services/fuelService.js";
+
+// POST /api/fuel/restock
+export const requestFuelRestock = async (req, res) => {
+    try {
+        const { amount } = req.body;
+        const stationId = req.user?.station_id || req.body.stationId; // fallback if needed
+
+        if (!stationId) {
+            return res.status(400).json({ success: false, message: "Station ID is required" });
+        }
+        if (!amount || amount <= 0) {
+            return res.status(400).json({ success: false, message: "Valid amount is required" });
+        }
+
+        const userId = req.user?.id || null;
+        const data = await createRestockRequest(stationId, amount, userId);
+
+        res.status(200).json({
+            success: true,
+            message: "Restock request submitted for approval",
+            data
+        });
+    } catch (error) {
+        console.error("Fuel Restock Error:", error);
+        res.status(500).json({ success: false, message: "Internal server error" });
+    }
+};
 
 // GET /api/fuel/dashboard
 export const getDashboard = async (req, res) => {

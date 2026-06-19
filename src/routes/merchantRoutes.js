@@ -44,7 +44,9 @@ import {
   getOutletDashboard,
   addOutletInventory,
   requestWebAccess,
-  getWebAccessStatus
+  getWebAccessStatus,
+  createSupportTicket,
+  getSupportTickets
 } from "../controllers/merchantController.js";
 import {
   verifyToken as authenticate,
@@ -55,7 +57,7 @@ const router = express.Router();
 
 // All merchant routes require authentication and 'merchant' or 'admin' role
 router.use(authenticate);
-router.use(authorizeRoles("merchant", "admin"));
+router.use(authorizeRoles("merchant"));
 
 // Dashboard
 router.get("/dashboard", getMerchantDashboard);
@@ -155,5 +157,8 @@ router.post("/outlets/:id/inventory", addOutletInventory);
 // Web Access Request
 router.post("/request-web-access", requestWebAccess);
 router.get("/web-access-status", getWebAccessStatus);
+// Support Tickets
+router.post("/support-tickets", createSupportTicket);
+router.get("/support-tickets", getSupportTickets);
 
 export default router;

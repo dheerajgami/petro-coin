@@ -8,6 +8,8 @@ import { createTransactionsTableQuery } from "./schemas/transactions.js";
 import { createJourneysTableQuery } from "./schemas/journeys.js";
 import { createSettlementsTableQuery } from "./schemas/settlements.js";
 import { createSystemUtilitiesTableQuery } from "./schemas/systemUtilities.js";
+import { createSupportTicketsTableQuery } from "./schemas/supportTickets.js";
+import { createAdminNotificationsTableQuery } from "./schemas/adminNotifications.js";
 
 export const runMigrations = async () => {
     try {
@@ -29,6 +31,8 @@ export const runMigrations = async () => {
         await pool.query(createJourneysTableQuery);
         await pool.query(createSettlementsTableQuery);
         await pool.query(createSystemUtilitiesTableQuery);
+        await pool.query(createSupportTicketsTableQuery);
+        await pool.query(createAdminNotificationsTableQuery);
 
         // ── Safe column additions (for existing DBs without FORCE_RESET) ──────────
         await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS station_name VARCHAR(255);`);

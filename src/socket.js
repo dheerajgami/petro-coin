@@ -14,8 +14,11 @@ export const initSocket = (server) => {
   io.on("connection", (socket) => {
     console.log("🔌 A new user connected:", socket.id);
 
-    // Join specific rooms based on query parameters
-    const { userId, role } = socket.handshake.query;
+    // Join admin_room by default to support unauthenticated socket listeners
+    socket.join('admin_room');
+    console.log(`User ${socket.id} joined admin_room by default`);
+
+    const { userId, role } = socket.handshake.query || {};
 
     if (userId) {
       socket.join(`room_${userId}`);

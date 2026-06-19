@@ -369,6 +369,56 @@ export const getTokenDetails = async (req, res) => {
   }
 };
 
+export const updateTokenRequestStatus = async (req, res) => {
+  try {
+    const { tokenId } = req.params;
+    const { status } = req.body;
+    
+    if (!status || !['approved', 'rejected'].includes(status.toLowerCase())) {
+        return res.status(400).json({ success: false, message: "Invalid status. Must be 'approved' or 'rejected'." });
+    }
+
+    let result;
+    if (tokenId && String(tokenId).startsWith("REQ-")) {
+        const numericId = Number.parseInt(String(tokenId).replace(/\D/g, ""), 10);
+        const { pool } = await import('../config/db.js');
+        const txRes = await pool.query("SELECT audit_metadata FROM transactions WHERE id = $1", [numericId]);
+        const metadata = txRes.rows[0]?.audit_metadata || {};
+        
+        if (metadata.is_dynamic_mint_request) {
+             result = await adminService.reviewDynamicMintRequest({ status }, { requestId: tokenId });
+        } else {
+             result = await adminService.approveInventoryRequest({ status }, { requestId: tokenId });
+        }
+    } else if (status.toLowerCase() === 'approved') {
+        result = await adminService.approveTokenRequest(tokenId);
+    } else {
+        result = await adminService.rejectTokenRequest(tokenId);
+    }
+
+    if (result?.success !== undefined) {
+        return res.status(200).json(result);
+    }
+    return res.status(200).json({ success: true, message: `Token request ${status} successfully`, data: result });
+  } catch (error) {
+    console.error("updateTokenRequestStatus Error:", error);
+    if (error.status) {
+      return res.status(error.status).json(error.details || { success: false, message: error.message });
+    }
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+export const getTokenRequests = async (req, res) => {
+  try {
+    const result = await adminService.getTokenRequests();
+    return res.status(200).json({ success: true, data: result });
+  } catch (error) {
+    console.error("getTokenRequests Error:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
 export const transferToken = async (req, res) => {
   try {
     const result = await adminService.transferToken(req.body);
@@ -425,7 +475,7 @@ export const getTransactionsDashboard = async (req, res) => {
     }
     return res.status(200).json({ success: true, data: result });
   } catch (error) {
-    console.error("getTransactionsDashboard Error:", error);
+    console.error("getTransactionsDashboard Error:", error);  
     if (error.status) {
       return res.status(error.status).json(error.details || { success: false, message: error.message });
     }
@@ -664,7 +714,16 @@ export const downloadComplianceDocument = async (req, res) => {
         return res.redirect(result.redirectUrl);
     }
     if (result.filePath) {
-        return res.download(result.filePath);
+        const downloadName = result.fileName || "compliance_document.pdf";
+        return res.download(result.filePath, downloadName, (err) => {
+            if (result.isTemporary) {
+                import("node:fs").then((fs) => {
+                    fs.unlink(result.filePath, (unlinkErr) => {
+                        if (unlinkErr) console.error("Error unlinking temporary file:", unlinkErr);
+                    });
+                });
+            }
+        });
     }
     if (result?.success !== undefined) {
         return res.status(200).json(result);
@@ -933,6 +992,11 @@ export const getStationAnalytics = async (req, res) => {
 export const exportStationReport = async (req, res) => {
   try {
     const result = await adminService.exportStationReport(req.query, req.params);
+    if (result?.isFile) {
+      res.setHeader('Content-Disposition', `attachment; filename="${result.fileName}"`);
+      res.setHeader('Content-Type', result.contentType);
+      return res.status(200).send(result.fileData);
+    }
     if (result?.success !== undefined) {
         return res.status(200).json(result);
     }
@@ -1049,6 +1113,306 @@ export const commonFilter = async (req, res) => {
     return res.status(200).json(result);
   } catch (error) {
     console.error("commonFilter Error:", error);
+    if (error.status) {
+      return res.status(error.status).json(error.details || { success: false, message: error.message });
+    }
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+export const getLiveNotifications = async (req, res) => {
+  try {
+    const result = await adminService.getLiveNotifications(req.query, req.user);
+    if (result?.success !== undefined) {
+        return res.status(200).json(result);
+    }
+    return res.status(200).json({ success: true, data: result });
+  } catch (error) {
+    console.error("getLiveNotifications Error:", error);
+    if (error.status) {
+      return res.status(error.status).json(error.details || { success: false, message: error.message });
+    }
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+export const markNotificationAsRead = async (req, res) => {
+  try {
+    const result = await adminService.markNotificationAsRead(req.params.id);
+    return res.status(200).json(result);
+  } catch (error) {
+    console.error("markNotificationAsRead Error:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+export const deleteNotification = async (req, res) => {
+  try {
+    const result = await adminService.deleteNotification(req.params.id);
+    return res.status(200).json(result);
+  } catch (error) {
+    console.error("deleteNotification Error:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+
+import { getPendingRestocks, approveRestockRequest } from "../services/fuelService.js";
+
+export const getFuelRestockRequests = async (req, res) => {
+  try {
+    const data = await getPendingRestocks();
+    return res.status(200).json({ success: true, data });
+  } catch (error) {
+    console.error("getFuelRestockRequests Error:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+export const approveFuelRestockRequest = async (req, res) => {
+  try {
+    const { requestId, status } = req.body;
+    if (!requestId || !status) {
+      return res.status(400).json({ success: false, message: "Missing required fields" });
+    }
+    const data = await approveRestockRequest(requestId, status);
+    return res.status(200).json({ success: true, message: `Request ${status} successfully`, data });
+  } catch (error) {
+    console.error("approveFuelRestockRequest Error:", error);
+    return res.status(500).json({ success: false, message: error.message || "Internal server error" });
+  }
+};
+
+// ─── GET /api/fuel/settlements/export ────────────────────────────────────────
+// Returns a PDF file of all settlement records for the logged-in fuel admin
+export const exportSettlementsPDF = async (req, res) => {
+  import("pdfkit").then(async ({ default: PDFDocument }) => {
+    const { pool } = await import("../config/db.js");
+      const { getSettlementListQuery, getSettlementStatsQuery } = await import("../queries/fuelStationQueries.js");
+
+      // Fetch stats + settlement list
+      const [statsRes, listRes] = await Promise.all([
+        pool.query(getSettlementStatsQuery),
+        pool.query(getSettlementListQuery, [null])
+      ]);
+
+      const stats = statsRes.rows[0] || {};
+      const settlements = listRes.rows || [];
+
+      // Create PDF document
+      const doc = new PDFDocument({ margin: 40, size: "A4" });
+
+      // Stream directly to response
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="settlement_report_${new Date().toISOString().split("T")[0]}.pdf"`
+      );
+      doc.pipe(res);
+
+      // ── Header ──────────────────────────────────────────────────────────────
+      doc
+        .rect(0, 0, doc.page.width, 80)
+        .fill("#1b2b4d");
+
+      doc
+        .fillColor("#ffffff")
+        .fontSize(20)
+        .font("Helvetica-Bold")
+        .text("Petro-Coin", 40, 20)
+        .fontSize(10)
+        .font("Helvetica")
+        .text("Settlement Reports & Reconciliation", 40, 46)
+        .text(`Generated: ${new Date().toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })}`, 40, 60);
+
+      doc.moveDown(4);
+
+      // ── Summary Stats Cards ──────────────────────────────────────────────────
+      const cardY = 100;
+      const cardW = 160;
+      const cardGap = 10;
+      const cardStartX = 40;
+
+      const cards = [
+        { label: "Total Settled", value: `₹${Number(stats.total_settled || 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}` },
+        { label: "Pending Settlements", value: `₹${Number(stats.pending_settlements || 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}` },
+        { label: "Total Transactions", value: String(stats.total_transactions || 0) },
+      ];
+
+      cards.forEach((card, i) => {
+        const x = cardStartX + i * (cardW + cardGap);
+        doc.roundedRect(x, cardY, cardW, 55, 6).fillAndStroke("#f0f4ff", "#d0daf0");
+        doc.fillColor("#1b2b4d").fontSize(9).font("Helvetica").text(card.label, x + 10, cardY + 10);
+        doc.fillColor("#1b2b4d").fontSize(14).font("Helvetica-Bold").text(card.value, x + 10, cardY + 26);
+      });
+
+      doc.y = cardY + 75;
+      doc.moveDown(0.5);
+
+      // ── Table Header ────────────────────────────────────────────────────────
+      const tableTop = doc.y;
+      const colWidths = [75, 110, 100, 80, 70, 70];
+      const colHeaders = ["ID", "Station Name", "Period", "Amount (INR)", "Status", "Date"];
+      const colX = [40, 115, 225, 325, 405, 475];
+
+      // Header row background
+      doc.rect(40, tableTop, 515, 22).fill("#1b2b4d");
+
+      colHeaders.forEach((header, i) => {
+        doc
+          .fillColor("#ffffff")
+          .fontSize(8)
+          .font("Helvetica-Bold")
+          .text(header, colX[i], tableTop + 7, { width: colWidths[i], align: "left" });
+      });
+
+      doc.y = tableTop + 22;
+
+      // ── Table Rows ──────────────────────────────────────────────────────────
+      if (settlements.length === 0) {
+        doc
+          .fillColor("#64748b")
+          .fontSize(10)
+          .font("Helvetica")
+          .text("No settlement records found.", 40, doc.y + 20, { align: "center", width: 515 });
+      } else {
+        settlements.forEach((row, idx) => {
+          const rowY = doc.y;
+          const rowH = 20;
+
+          // Alternate row colors
+          const bgColor = idx % 2 === 0 ? "#f8fafc" : "#ffffff";
+          doc.rect(40, rowY, 515, rowH).fill(bgColor);
+
+          // Status badge color
+          const statusColor =
+            row.status?.toLowerCase() === "processed" ? "#16a34a" :
+            row.status?.toLowerCase() === "pending"   ? "#d97706" : "#dc2626";
+
+          const rowData = [
+            row.settlement_id || "-",
+            row.station_name || "-",
+            row.period_description || "-",
+            `₹${Number(row.amount || 0).toLocaleString("en-IN", { minimumFractionDigits: 2 })}`,
+            null, // status rendered separately
+            row.date ? new Date(row.date).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" }) : "-",
+          ];
+
+          rowData.forEach((cell, ci) => {
+            if (cell === null) return; // skip status column here
+            doc
+              .fillColor("#1e293b")
+              .fontSize(7.5)
+              .font("Helvetica")
+              .text(cell, colX[ci], rowY + 6, { width: colWidths[ci], align: "left" });
+          });
+
+          // Status badge
+          doc
+            .fillColor(statusColor)
+            .fontSize(7.5)
+            .font("Helvetica-Bold")
+            .text((row.status || "-").toUpperCase(), colX[4], rowY + 6, { width: colWidths[4], align: "left" });
+
+          // Row bottom border
+          doc.moveTo(40, rowY + rowH).lineTo(555, rowY + rowH).strokeColor("#e2e8f0").lineWidth(0.5).stroke();
+
+          doc.y = rowY + rowH;
+
+          // New page if needed
+          if (doc.y > doc.page.height - 80) {
+            doc.addPage();
+            doc.y = 40;
+          }
+        });
+      }
+
+      // ── Footer ───────────────────────────────────────────────────────────────
+      doc.moveDown(2);
+      doc
+        .moveTo(40, doc.y)
+        .lineTo(555, doc.y)
+        .strokeColor("#cbd5e1")
+        .lineWidth(1)
+        .stroke();
+      doc.moveDown(0.5);
+      doc
+        .fillColor("#94a3b8")
+        .fontSize(8)
+        .font("Helvetica")
+        .text(
+          `Petro-Coin Settlement Report  |  Total Records: ${settlements.length}  |  Report generated on ${new Date().toLocaleString("en-IN")}`,
+          40,
+          doc.y,
+          { align: "center", width: 515 }
+        );
+
+      doc.end();
+    }).catch(err => {
+      console.error("PDF Export Error:", err);
+      if (!res.headersSent) {
+        res.status(500).json({ success: false, message: "Failed to generate PDF" });
+      }
+    });
+};
+
+export const deleteCommonUser = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!id) {
+      return res.status(400).json({ success: false, message: "User ID is required" });
+    }
+    const result = await adminService.deleteCommonUser(id);
+    return res.status(200).json(result);
+  } catch (error) {
+    console.error("deleteCommonUser Error:", error);
+    if (error.status) {
+      return res.status(error.status).json(error.details || { success: false, message: error.message });
+    }
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+export const deleteComplianceRequest = async (req, res) => {
+  try {
+    const { requestId } = req.params;
+    if (!requestId) {
+      return res.status(400).json({ success: false, message: "Request ID is required" });
+    }
+    const result = await adminService.deleteComplianceRequest(requestId);
+    return res.status(200).json(result);
+  } catch (error) {
+    console.error("deleteComplianceRequest Error:", error);
+    if (error.status) {
+      return res.status(error.status).json(error.details || { success: false, message: error.message });
+    }
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+export const deleteTransporterTransaction = async (req, res) => {
+  try {
+    const { txnId } = req.params;
+    if (!txnId) {
+      return res.status(400).json({ success: false, message: "Transaction ID is required" });
+    }
+    const result = await adminService.deleteTransporterTransaction(txnId);
+    return res.status(200).json(result);
+  } catch (error) {
+    console.error("deleteTransporterTransaction Error:", error);
+    if (error.status) {
+      return res.status(error.status).json(error.details || { success: false, message: error.message });
+    }
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+export const createMerchantAdmin = async (req, res) => {
+  try {
+    const result = await adminService.createMerchantAdmin(req.body);
+    return res.status(201).json(result);
+  } catch (error) {
+    console.error("createMerchantAdmin Error:", error);
     if (error.status) {
       return res.status(error.status).json(error.details || { success: false, message: error.message });
     }

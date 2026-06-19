@@ -703,3 +703,35 @@ export const addOutletInventory = async (req, res) => {
     return res.status(500).json({ success: false, message: "Internal server error" });
   }
 };
+
+export const createSupportTicket = async (req, res) => {
+  try {
+    const result = await merchantService.createSupportTicket(req.user.id, req.body);
+    if (result?.success !== undefined) {
+        return res.status(200).json(result);
+    }
+    return res.status(200).json({ success: true, data: result });
+  } catch (error) {
+    console.error("createSupportTicket Error:", error);
+    if (error.status) {
+      return res.status(error.status).json(error.details || { success: false, message: error.message });
+    }
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+export const getSupportTickets = async (req, res) => {
+  try {
+    const result = await merchantService.getSupportTickets(req.user.id);
+    if (result?.success !== undefined) {
+        return res.status(200).json(result);
+    }
+    return res.status(200).json({ success: true, data: result });
+  } catch (error) {
+    console.error("getSupportTickets Error:", error);
+    if (error.status) {
+      return res.status(error.status).json(error.details || { success: false, message: error.message });
+    }
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};

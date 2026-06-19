@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS tokens (
     owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
     token_type VARCHAR(20) NOT NULL CHECK (token_type IN ('pre_minted', 'dynamic', 'fuel')),
     denomination DECIMAL(15, 2) NOT NULL,
-    status VARCHAR(20) NOT NULL CHECK (status IN ('available', 'active', 'used', 'burnt', 'lost')),
+    status VARCHAR(20) NOT NULL CHECK (status IN ('available', 'active', 'used', 'burnt', 'lost', 'pending', 'rejected')),
     expiry_date DATE,
     metadata JSONB DEFAULT '{}',
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,

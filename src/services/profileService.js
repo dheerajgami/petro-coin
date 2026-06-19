@@ -2,6 +2,7 @@ import User from "../model/userModel.js";
 import { hashPassword, comparePassword } from "../utils/authUtils.js";
 import fs from "node:fs";
 import path from "node:path";
+import { pool } from "../config/db.js";
 
 // Helper to construct profile data for any role
 const getConstructedProfileData = async (userId) => {
@@ -86,31 +87,44 @@ export const getProfileData = async (userId) => {
     return await getConstructedProfileData(userId);
 };
 
-export const updateProfileData = async (userId, role, updateData) => {
+export const updateProfileData = async (userId, role, updateData = {}) => {
+    updateData = updateData || {};
     let updated;
 
-    if (role === 'customer') {
-        const { fullName, mobileNumber, date_of_birth, gender, location, profile_photo } = updateData;
-        updated = await User.updateCustomerProfile(userId, { fullName, mobileNumber, date_of_birth, gender, location });
-        await processProfilePhotoUpload(userId, profile_photo);
-    } else if (role === 'merchant') {
-        const { businessName, phoneNumber, businessAddress, profileImage, profile_photo } = updateData;
-        updated = await User.updateMerchantProfile(userId, { 
-            businessName, 
-            mobileNumber: phoneNumber, 
-            address: businessAddress 
-        });
-        await processProfilePhotoUpload(userId, profileImage || profile_photo);
-    } else if (role === 'fuel' || role === 'admin') {
-        const { fullName, mobileNumber, shift, profile_photo, profileImage, address, phone } = updateData;
-        const actualPhone = phone || mobileNumber;
-        updated = await User.updateFuelProfile(userId, { fullName, mobileNumber: actualPhone, shift, address });
-        await processProfilePhotoUpload(userId, profile_photo || profileImage);
-    } else if (role === 'transport') {
-        const { fullName, mobileNumber } = updateData;
-        updated = await User.updateTransportProfile(userId, { fullName, mobileNumber });
-    } else {
-        throw new Error(`Profile update for role '${role}' is not supported`);
+    try {
+        if (role === 'customer') {
+            const { fullName, mobileNumber, date_of_birth, gender, location, profile_photo } = updateData;
+            updated = await User.updateCustomerProfile(userId, { fullName, mobileNumber, date_of_birth, gender, location });
+            await processProfilePhotoUpload(userId, profile_photo);
+        } else if (role === 'merchant') {
+            const { businessName, phoneNumber, businessAddress, profileImage, profile_photo } = updateData;
+            updated = await User.updateMerchantProfile(userId, { 
+                businessName, 
+                mobileNumber: phoneNumber, 
+                address: businessAddress 
+            });
+            await processProfilePhotoUpload(userId, profileImage || profile_photo);
+        } else if (role === 'fuel' || role === 'admin') {
+            const { fullName, mobileNumber, shift, profile_photo, profileImage, address, phone } = updateData;
+            const actualPhone = phone || mobileNumber;
+            updated = await User.updateFuelProfile(userId, { fullName, mobileNumber: actualPhone, shift, address });
+            await processProfilePhotoUpload(userId, profile_photo || profileImage);
+        } else if (role === 'transport') {
+            const { fullName, mobileNumber } = updateData;
+            updated = await User.updateTransportProfile(userId, { fullName, mobileNumber });
+        } else {
+            throw new Error(`Profile update for role '${role}' is not supported`);
+        }
+    } catch (dbError) {
+        if (dbError.code === '23505') {
+            if (dbError.constraint === 'users_mobile_number_key' || (dbError.detail && dbError.detail.includes("mobile_number"))) {
+                throw new Error("Mobile number is already in use by another account");
+            }
+            if (dbError.constraint === 'users_email_key' || (dbError.detail && dbError.detail.includes("email"))) {
+                throw new Error("Email address is already in use by another account");
+            }
+        }
+        throw dbError;
     }
 
     if (!updated) {
@@ -179,4 +193,20 @@ export const uploadProfilePhoto = async (userId, file, photoInput) => {
 export const removeProfilePhoto = async (userId) => {
     await User.deleteProfilePhoto(userId);
     return await getConstructedProfileData(userId);
+};
+
+export const getNotificationPreferences = async (userId) => {
+    const query = `SELECT notification_preferences FROM users WHERE id = $1`;
+    const res = await pool.query(query, [userId]);
+    if (res.rows.length === 0) throw new Error("User not found");
+    return res.rows[0].notification_preferences || { email: true, sms: true, transaction: true, settlement: true };
+};
+
+export const updateNotificationPreferences = async (userId, preferences) => {
+    const current = await getNotificationPreferences(userId);
+    const updated = { ...current, ...preferences };
+    const query = `UPDATE users SET notification_preferences = $1::jsonb WHERE id = $2 RETURNING notification_preferences`;
+    const res = await pool.query(query, [JSON.stringify(updated), userId]);
+    if (res.rows.length === 0) throw new Error("User not found");
+    return res.rows[0].notification_preferences;
 };

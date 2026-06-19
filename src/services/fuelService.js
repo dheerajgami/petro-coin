@@ -415,3 +415,53 @@ export const updateStationData = async (stationId, data) => {
     const updatedDetails = await FuelStationManagement.getStationDetails(stationId);
     return formatStationResponse(updatedDetails);
 };
+
+export const restockFuelData = async (stationId, amount) => {
+    const { restockFuelQuery } = await import("../queries/fuelStationQueries.js");
+    const result = await pool.query(restockFuelQuery, [amount, stationId]);
+    if (result.rows.length === 0) {
+        throw new Error("Station not found");
+    }
+    return result.rows[0];
+};
+
+export const createRestockRequest = async (stationId, amount, userId) => {
+    const { insertRestockRequestQuery } = await import("../queries/fuelStationQueries.js");
+    const result = await pool.query(insertRestockRequestQuery, [stationId, amount, userId]);
+    return result.rows[0];
+};
+
+export const getPendingRestocks = async () => {
+    const { getPendingRestockRequestsQuery } = await import("../queries/fuelStationQueries.js");
+    const result = await pool.query(getPendingRestockRequestsQuery);
+    return result.rows;
+};
+
+export const approveRestockRequest = async (requestId, status) => {
+    const { getRestockRequestByIdQuery, updateRestockRequestStatusQuery } = await import("../queries/fuelStationQueries.js");
+    
+    // Check if valid status
+    if (!['approved', 'rejected'].includes(status)) {
+        throw new Error("Invalid status");
+    }
+
+    const reqResult = await pool.query(getRestockRequestByIdQuery, [requestId]);
+    if (reqResult.rows.length === 0) {
+        throw new Error("Restock request not found");
+    }
+    
+    const request = reqResult.rows[0];
+    if (request.status !== 'pending') {
+        throw new Error(`Request is already ${request.status}`);
+    }
+
+    // If approved, restock the fuel
+    if (status === 'approved') {
+        await restockFuelData(request.station_id, request.amount);
+    }
+
+    // Update the request status
+    const updateResult = await pool.query(updateRestockRequestStatusQuery, [status, requestId]);
+    return updateResult.rows[0];
+};
+

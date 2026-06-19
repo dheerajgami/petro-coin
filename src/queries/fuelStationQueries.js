@@ -482,4 +482,40 @@ export const getAdminTransactionListQuery = `
   LIMIT 100;
 `;
 
+export const restockFuelQuery = `
+UPDATE fuel_stations
+SET 
+    current_fuel = LEAST(current_fuel + $1, fuel_capacity),
+    fuel_balance = LEAST(fuel_balance + $1, fuel_capacity),
+    last_restock_date = CURRENT_TIMESTAMP,
+    updated_at = CURRENT_TIMESTAMP
+WHERE station_id = $2
+RETURNING *;
+`;
+
+export const insertRestockRequestQuery = `
+INSERT INTO fuel_restock_requests (station_id, amount, requested_by)
+VALUES ($1, $2, $3)
+RETURNING *;
+`;
+
+export const getPendingRestockRequestsQuery = `
+SELECT r.*, fs.station_name, fs.fuel_balance, fs.fuel_capacity, u.full_name as requested_by_name
+FROM fuel_restock_requests r
+JOIN fuel_stations fs ON fs.station_id = r.station_id
+LEFT JOIN users u ON u.id = r.requested_by
+WHERE r.status = 'pending'
+ORDER BY r.created_at ASC;
+`;
+
+export const getRestockRequestByIdQuery = `
+SELECT * FROM fuel_restock_requests WHERE id = $1;
+`;
+
+export const updateRestockRequestStatusQuery = `
+UPDATE fuel_restock_requests
+SET status = $1, updated_at = CURRENT_TIMESTAMP
+WHERE id = $2
+RETURNING *;
+`;
 

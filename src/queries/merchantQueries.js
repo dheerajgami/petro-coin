@@ -11,7 +11,9 @@ SELECT
     title, 
     content AS message, 
     metadata->>'type' AS "notificationType", 
+    COALESCE((metadata->>'is_read')::boolean, false) AS "is_read",
     COALESCE((metadata->>'is_read')::boolean, false) AS "isRead",
+    created_at AS "created_at",
     created_at AS "createdAt",
     TO_CHAR(created_at, 'HH12:MI AM') AS "time",
     CASE 
@@ -103,7 +105,9 @@ SELECT
     "message",
     "notificationType",
     "isRead",
+    "isRead" AS "is_read",
     "createdAt",
+    "createdAt" AS "created_at",
     TO_CHAR("createdAt", 'HH12:MI AM') AS "time",
     CASE 
         WHEN "createdAt" > NOW() - INTERVAL '24 hours' THEN 'Today'
@@ -206,7 +210,9 @@ SELECT
     message,
     "notificationType",
     "isRead",
+    "isRead" AS "is_read",
     "createdAt",
+    "createdAt" AS "created_at",
     TO_CHAR("createdAt", 'HH12:MI AM') AS time,
     CASE 
         WHEN "createdAt" > NOW() - INTERVAL '24 hours' THEN 'Today'

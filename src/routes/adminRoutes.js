@@ -34,6 +34,8 @@ import {
   transferToken,
   markTokenLostStolen,
   burnToken,
+  updateTokenRequestStatus,
+  getTokenRequests,
   // ── Transactions & Compliance handlers ──
   getTransactionsDashboard,
   getTransactionDetails,
@@ -50,6 +52,7 @@ import {
   reviewComplianceRequest,
   downloadComplianceDocument,
   getComplianceDetails,
+  deleteComplianceRequest,
   getReportsAnalytics,
   getSystemSettings,
   updateSystemSettings,
@@ -75,7 +78,15 @@ import {
   reviewOutletRequest,
   createSuperAdminOutlet,
   commonSearch,
-  commonFilter
+  commonFilter,
+  getLiveNotifications,
+  markNotificationAsRead,
+  deleteNotification,
+  getFuelRestockRequests,
+  approveFuelRestockRequest,
+  deleteCommonUser,
+  deleteTransporterTransaction,
+  createMerchantAdmin
 } from "../controllers/adminController.js";
 import {
   getFuelStationDashboard,
@@ -88,6 +99,7 @@ const router = express.Router();
 
 // ── Public Fuel Station Routes (no token required) ──
 router.get("/fuel-stations", getFuelStationDashboard); // GET stats + full station list
+router.get("/compliance/:requestId/download", downloadComplianceDocument);          // GET download/view documents (Public for browser download)
 
 // All routes below require authentication
 router.use(verifyToken);
@@ -96,6 +108,22 @@ router.use(verifyToken);
 router.get("/fuel-dashboard", authorizeRoles("admin", "fuel"), requireWebAccess, getFuelAdminDashboard);
 router.get("/profile", authorizeRoles("admin", "fuel"), requireWebAccess, profileController.getProfile);
 router.patch("/profile", authorizeRoles("admin", "fuel"), requireWebAccess, profileController.updateProfile);
+
+// ── Fuel Admin Stations Module (Shared) ──
+router.get("/stations", authorizeRoles("admin", "fuel", "merchant"), requireWebAccess, getAdminStationsList);
+router.post("/stations", authorizeRoles("admin", "fuel", "merchant"), requireWebAccess, createAdminStation);
+router.get("/managed-outlets", authorizeRoles("admin", "fuel", "merchant"), requireWebAccess, getAdminManagedOutlets);
+router.get("/managed-outlets/:stationId", authorizeRoles("admin", "fuel", "merchant"), requireWebAccess, getAdminStationDetails);
+router.post("/managed-outlets", authorizeRoles("admin", "fuel", "merchant"), requireWebAccess, createAdminStation);
+router.get("/stations/:stationId/analytics", authorizeRoles("admin", "fuel", "merchant"), requireWebAccess, getStationAnalytics);
+router.get("/stations/:stationId/export", authorizeRoles("admin", "fuel", "merchant"), requireWebAccess, exportStationReport);
+router.get("/inventory", authorizeRoles("admin", "fuel", "merchant"), requireWebAccess, getAdminInventory);
+router.get("/settlements", authorizeRoles("admin", "fuel", "merchant"), requireWebAccess, getFuelSettlements);
+router.post("/settlements", authorizeRoles("admin", "fuel", "merchant"), requireWebAccess, createFuelSettlement);
+router.get("/transactions", authorizeRoles("admin", "fuel", "merchant"), requireWebAccess, getAdminTransactions);
+
+// ── Shared Notifications Routes ────────────────────────────────────────────────
+router.get("/notifications/live", authorizeRoles("admin", "merchant"), getLiveNotifications);
 
 // ── Admin Only Routes ───────────────────────────────────────────────────────
 router.use(authorizeRoles("admin"));
@@ -116,10 +144,14 @@ router.post("/settings/change-password", changeAdminPassword); // POST update ad
 router.get("/settings/documentation", getSettingsDocumentation); // GET fetch documentation links & guides
 router.get("/settings/support", getSettingsSupport); // GET fetch support contact info & tickets
 router.post("/settings/support", submitSupportTicket); // POST submit support ticket / query
+router.put("/notifications/:id/read", markNotificationAsRead);
+router.delete("/notifications/:id", deleteNotification);
 
 // ── Customer Management ─────────────────────────────────────────────────────
 router.get("/customers", getCustomers); // GET customer list (serial)
 router.get("/customer/:customerId", getCustomerDetail); // GET single customer detail
+// ── Transporter Management ──────────────────────────────────────────────────
+router.delete("/transporters/:txnId", deleteTransporterTransaction); // DELETE transporter transaction (New)
 router.post("/generateCustomerId", generateCustomerId); // POST assign CUS-prefixed ID
 router.put("/customerStatus/:customerId", updateCustomerStatus); // PUT status + auto verification
 
@@ -137,6 +169,7 @@ router.put("/merchant/:merchantId/activate", activateMerchant);        // Shortc
 
 // ── Merchant Admin Dashboard (Super Admin) ──────────────────────────────────
 router.get("/merchant-admin-dashboard", getMerchantAdminDashboard);
+router.post("/merchant-admin", createMerchantAdmin); // Add new merchant admin
 router.get("/merchant-admin-dashboard/merchant/:id/details", getMerchantDetails);
 router.post("/merchant-admin-dashboard/merchant/:id/outlet", addMerchantOutlet);
 router.put("/merchant-admin-dashboard/minting/:mintId/review", reviewMinting);
@@ -151,20 +184,14 @@ router.post("/fuel-stations", addFuelStation); // POST create station
 router.patch("/fuel-stations/:id", updateFuelStation); // PATCH update station
 router.delete("/fuel-stations/:id", deleteFuelStation); // DELETE remove station
 
+// ── User Management (Common) ────────────────────────────────────────────────
+router.delete("/users/:id", deleteCommonUser); // DELETE common user API
+
 // ── Fuel Admin Stations Module (New) ───────────────────────────────────────
-router.get("/stations", getAdminStationsList);
-router.get("/managed-outlets", getAdminManagedOutlets);
-router.get("/managed-outlets/:stationId", getAdminStationDetails);
-router.post("/stations", createAdminStation);
-router.post("/managed-outlets", createAdminStation);
 router.post("/create-outlet", createSuperAdminOutlet); // POST create new outlet by Super Admin
 router.patch("/stations/:stationId/review", reviewAdminStation);
-router.get("/stations/:stationId/analytics", getStationAnalytics);
-router.get("/stations/:stationId/export", exportStationReport);
-router.get("/inventory", getAdminInventory);
-router.get("/settlements", getFuelSettlements);
-router.post("/settlements", createFuelSettlement);
-router.get("/transactions", getAdminTransactions);
+router.get("/fuel-restocks", getFuelRestockRequests);
+router.put("/fuel-restocks/approve", approveFuelRestockRequest);
 
 // ── Merchant Inventory Requests ─────────────────────────────────────────────
 router.get("/inventory-requests", getAllInventoryRequests);                  // GET all requests
@@ -172,10 +199,14 @@ router.get("/pending-inventory-requests", getPendingInventoryRequests);      // 
 router.put("/pending-inventory-requests/:requestId", approveInventoryRequest); // PUT approve/reject by requestId in param
 router.put("/approve-inventory", approveInventoryRequest);                   // PUT approve/reject (requestId in body)
 
-// ── Token Management V2 (Dashboard & Modal Operations) ──────────────────────
+// ── Token Requests (New) ────────────────────────────────────────────────────────
+router.get("/tokens/requests", getTokenRequests);                              // GET all token requests
+router.put("/tokens/requests/:tokenId/status", updateTokenRequestStatus);      // PUT approve/reject token request
+
+// ── Token Management ────────────────────────────────────────────────────────────
 router.get("/tokens/dashboard", getTokensDashboard);                           // GET stats + filtered list
-router.get("/tokens/:tokenId", getTokenDetails);                               // GET single token details
 router.post("/tokens/transfer", transferToken);                                // POST transfer token ownership
+router.get("/tokens/:tokenId", getTokenDetails);                               // GET single token details
 router.put("/tokens/:tokenId/status", markTokenLostStolen);                    // PUT lock status (Lost/Stolen)
 router.put("/tokens/:tokenId/burn", burnToken);                                // PUT permanently burn tokens
 
@@ -194,7 +225,7 @@ router.get("/compliance", getComplianceDashboard);                              
 router.get("/compliance/:requestId", getComplianceDetails);                        // GET details of a specific compliance request
 router.post("/compliance", submitComplianceRequest);                               // POST submit customer/merchant KYC request
 router.put("/compliance/:requestId/review", reviewComplianceRequest);              // PUT review (approve/reject) customer/merchant KYC
-router.get("/compliance/:requestId/download", downloadComplianceDocument);          // GET download/view documents
+router.delete("/compliance/:requestId", deleteComplianceRequest);                    // DELETE compliance request
 
 
 

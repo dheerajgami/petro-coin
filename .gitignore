@@ -24,3 +24,10 @@ uploads/
 /clear*.js
 /test*.cjs
 /trigger_*.js
+/check_*.cjs
+/diagnose_*.js
+/reset_*.js
+/truncate_*.js
+/update_*.js
+*.zip
+*.pdf

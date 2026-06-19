@@ -72,6 +72,27 @@ app.use(
 );
 app.use(express.json());
 
+// API Request Logger Middleware
+app.use((req, res, next) => {
+  const start = Date.now();
+  
+  // Intercept response to log the status
+  const originalSend = res.send;
+  res.send = function (body) {
+    const duration = Date.now() - start;
+    
+    // Log the API hit and its outcome
+    if (res.statusCode >= 400) {
+      console.log(`❌ [${req.method}] ${req.url} - ${res.statusCode} ERROR (${duration}ms)`);
+    } else {
+      console.log(`✅ [${req.method}] ${req.url} - ${res.statusCode} OK (${duration}ms)`);
+    }
+    
+    return originalSend.call(this, body);
+  };
+  next();
+});
+
 // Serve uploaded files statically
 app.use("/uploads", express.static("uploads"));
 
@@ -110,4 +131,4 @@ server.listen(PORT, HOST, () => {
   console.log(`📡 Local:   http://localhost:${PORT}`);
   console.log(`🌐 Network: http://${NETWORK}:${PORT}\n`);
 });
-    
+ 

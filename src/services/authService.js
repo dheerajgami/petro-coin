@@ -7,6 +7,7 @@ import { getIo } from "../socket.js";
 const emitToAdmin = (event, data) => {
     try {
         getIo().to("admin_room").emit(event, data);
+        getIo().emit("new_notification", data);
     } catch (err) {
         console.error("Socket emit error:", err.message);
     }

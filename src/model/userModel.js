@@ -765,8 +765,42 @@ export const FuelStation = {
 
   // Delete a fuel station by ID
   delete: async (id) => {
-    const result = await pool.query(deleteFuelStationQuery, [id]);
-    return result.rows[0];
+    let numericId = parseInt(id, 10);
+    let userDeleted = null;
+    let stationDeleted = null;
+
+    if (!isNaN(numericId)) {
+      // 1. Check if there is a user with this id and role = 'fuel'
+      const userRes = await pool.query("SELECT id, role, full_name, station_id FROM users WHERE id = $1 AND role = 'fuel'", [numericId]);
+      if (userRes.rows.length > 0) {
+        const userObj = userRes.rows[0];
+        // Delete the user
+        await pool.query("DELETE FROM users WHERE id = $1", [numericId]);
+        userDeleted = userObj;
+
+        // Delete from fuel_stations using station_id or station_name
+        const deleteStationRes = await pool.query(
+          "DELETE FROM fuel_stations WHERE station_id = $1 OR LOWER(TRIM(station_name)) = LOWER(TRIM($2)) RETURNING *",
+          [userObj.station_id, userObj.full_name]
+        );
+        stationDeleted = deleteStationRes.rows[0];
+      } else {
+        // No user found, delete from fuel_stations table by id directly
+        const deleteStationRes = await pool.query("DELETE FROM fuel_stations WHERE id = $1 RETURNING *", [numericId]);
+        stationDeleted = deleteStationRes.rows[0];
+      }
+    } else {
+      // It's a string, treat it as station_id
+      // Find and delete the user with this station_id
+      const userRes = await pool.query("DELETE FROM users WHERE station_id = $1 AND role = 'fuel' RETURNING *", [id]);
+      userDeleted = userRes.rows[0];
+
+      // Delete from fuel_stations
+      const deleteStationRes = await pool.query("DELETE FROM fuel_stations WHERE station_id = $1 RETURNING *", [id]);
+      stationDeleted = deleteStationRes.rows[0];
+    }
+
+    return userDeleted || stationDeleted;
   },
 };
 
@@ -1711,20 +1745,20 @@ export const AdminTokenRequest = {
       // Step 1: Get the request details before updating
       const requestRes = await client.query(
         `SELECT 
-           t.receiver_id AS "merchantId",
+           t.sender_id,
+           t.receiver_id,
            (t.audit_metadata->>'token_type') AS "tokenType",
            (t.audit_metadata->>'denomination')::DECIMAL AS denomination,
            (t.audit_metadata->>'quantity')::INTEGER AS quantity,
-           t.amount AS "totalValue",
-           u.full_name AS "merchantName",
-           'MER' || LPAD(u.id::text, 3, '0') AS "merchantCode"
+           t.amount AS "totalValue"
          FROM transactions t
-         JOIN users u ON u.id = t.receiver_id
          WHERE t.id = $1`,
         [requestId]
       );
       if (requestRes.rows.length === 0) throw new Error('Inventory request not found');
       const req = requestRes.rows[0];
+      const isOutletInventory = req.tokenType === 'outlet_inventory';
+      const merchantNumericId = isOutletInventory ? Number(req.sender_id) : Number(req.receiver_id);
 
       // Step 2: Update transaction status
       let dbStatus;
@@ -1742,70 +1776,114 @@ export const AdminTokenRequest = {
 
       let tokensGenerated = 0;
       let sampleTokenIds = [];
+      let merchantName = 'Merchant';
+      let merchantCode = 'MER000';
 
       if (status === 'approved') {
         const quantity = Number(req.quantity);
         const denomination = Number(req.denomination);
         const totalValue = Number(req.totalValue);
-        const merchantId = Number(req.merchantId);
-        const tokenType = req.tokenType;             // 'pre_minted' | 'dynamic'
-        const merchantCode = req.merchantCode;          // e.g. 'MER001'
-        const prefix = tokenType === 'pre_minted' ? 'PMT' : 'DYN';
-        const dateStr = new Date().toISOString().slice(0, 10).replaceAll('-', ''); // '20260529'
+        const tokenType = req.tokenType;             // 'pre_minted' | 'dynamic' | 'outlet_inventory'
+        
+        const isOutletInventory = tokenType === 'outlet_inventory';
+        const merchantId = isOutletInventory ? Number(req.sender_id) : Number(req.receiver_id);
+        const outletId = isOutletInventory ? Number(req.receiver_id) : null;
 
-        // Step 3: Bulk insert individual tokens with unique UIDs
-        // Use batch inserts of up to 500 rows for performance
-        const BATCH_SIZE = 500;
-        const tokenUids = [];
+        const uRes = await client.query("SELECT full_name, 'MER' || LPAD(id::text, 3, '0') AS merchant_code FROM users WHERE id = $1", [merchantId]);
+        merchantName = uRes.rows[0].full_name;
+        merchantCode = uRes.rows[0].merchant_code;
 
-        for (let i = 1; i <= quantity; i++) {
-          const seq = String(i).padStart(4, '0');
-          tokenUids.push(`${prefix}-${merchantCode}-${denomination}-${dateStr}-${seq}`);
-        }
+        if (isOutletInventory) {
+            // Verify merchant balance
+            const merchantRes = await client.query("SELECT token_balance FROM users WHERE id = $1 FOR UPDATE", [merchantId]);
+            if (Number(merchantRes.rows[0].token_balance || 0) < totalValue) {
+                throw new Error("Insufficient token balance in merchant wallet to allocate to outlet");
+            }
+            
+            // Deduct from merchant
+            await client.query("UPDATE users SET token_balance = token_balance - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2", [totalValue, merchantId]);
+            
+            // Add to outlet
+            await client.query("UPDATE users SET token_balance = COALESCE(token_balance, 0) + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND parent_id = $3", [totalValue, outletId, merchantId]);
+            
+            // Insert into tokens table so it shows up in Token Management
+            const dateStr = new Date().toISOString().slice(0, 10).replaceAll('-', '');
+            const tokenUid = `OUT-${merchantCode}-${outletId}-${dateStr}-${requestId}`;
+            await client.query(
+                `INSERT INTO tokens (token_uid, denomination, owner_id, token_type, status)
+                 VALUES ($1, $2, $3, 'outlet_inventory', 'active')`,
+                [tokenUid, totalValue, outletId]
+            );
 
-        sampleTokenIds = tokenUids.slice(0, 3);
-
-        // Insert in batches
-        for (let batchStart = 0; batchStart < quantity; batchStart += BATCH_SIZE) {
-          const batch = tokenUids.slice(batchStart, batchStart + BATCH_SIZE);
-          const placeholders = batch.map((_, idx) => {
-            const base = idx * 4;
-            return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, 'available')`;
-          }).join(', ');
-
-          const values = [];
-          batch.forEach(uid => {
-            values.push(uid, denomination, merchantId, tokenType);
-          });
-
-          await client.query(
-            `INSERT INTO tokens (token_uid, denomination, owner_id, token_type, status)
-             VALUES ${placeholders}
-             ON CONFLICT (token_uid) DO NOTHING`,
-            values
-          );
-
-          tokensGenerated += batch.length;
-        }
-
-        // Step 4: Update merchant balance based on token type
-        if (tokenType === 'dynamic') {
-          await client.query(
-            `UPDATE users
-             SET dynamic_balance = COALESCE(dynamic_balance, 0) + $1::NUMERIC,
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE id = $2`,
-            [totalValue, merchantId]
-          );
+            tokensGenerated = totalValue; // Represent tokens transferred
         } else {
-          // pre_minted: add to token_balance
-          await client.query(
-            `UPDATE users
-             SET token_balance = COALESCE(token_balance, 0) + $1::NUMERIC,
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE id = $2`,
-            [totalValue, merchantId]
-          );
+            const prefix = tokenType === 'pre_minted' ? 'PMT' : 'DYN';
+            const dateStr = new Date().toISOString().slice(0, 10).replaceAll('-', ''); // '20260529'
+
+            // Step 3: Bulk insert individual tokens with unique UIDs
+            const BATCH_SIZE = 500;
+            const tokenUids = [];
+            
+            const generateRandomLetters = (length) => {
+                let result = '';
+                const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+                for (let i = 0; i < length; i++) {
+                    result += characters.charAt(Math.floor(Math.random() * characters.length));
+                }
+                return result;
+            };
+            
+            const letters = generateRandomLetters(2);
+            const timePart = Date.now().toString().slice(-6);
+
+            for (let i = 1; i <= quantity; i++) {
+              const seq = String(i).padStart(4, '0');
+              tokenUids.push(`TKN-${timePart}${letters}${requestId}${seq}`);
+            }
+
+            sampleTokenIds = tokenUids.slice(0, 3);
+
+            // Insert in batches
+            for (let batchStart = 0; batchStart < quantity; batchStart += BATCH_SIZE) {
+              const batch = tokenUids.slice(batchStart, batchStart + BATCH_SIZE);
+              const placeholders = batch.map((_, idx) => {
+                const base = idx * 4;
+                return `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, 'available')`;
+              }).join(', ');
+
+              const values = [];
+              batch.forEach(uid => {
+                values.push(uid, denomination, merchantId, tokenType);
+              });
+
+              await client.query(
+                `INSERT INTO tokens (token_uid, denomination, owner_id, token_type, status)
+                 VALUES ${placeholders}
+                 ON CONFLICT (token_uid) DO NOTHING`,
+                values
+              );
+
+              tokensGenerated += batch.length;
+            }
+
+            // Step 4: Update merchant balance based on token type
+            if (tokenType === 'dynamic') {
+              await client.query(
+                `UPDATE users
+                 SET dynamic_balance = COALESCE(dynamic_balance, 0) + $1::NUMERIC,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = $2`,
+                [totalValue, merchantId]
+              );
+            } else {
+              await client.query(
+                `UPDATE users
+                 SET token_balance = COALESCE(token_balance, 0) + $1::NUMERIC,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = $2`,
+                [totalValue, merchantId]
+              );
+            }
         }
       }
 
@@ -1813,8 +1891,9 @@ export const AdminTokenRequest = {
 
       return {
         requestId: Number(requestId),
-        merchantId: req.merchantCode,
-        merchantName: req.merchantName,
+        merchantId: merchantCode,
+        merchantNumericId,
+        merchantName: merchantName,
         tokenType: req.tokenType,
         denomination: Number(req.denomination),
         quantity: Number(req.quantity),
@@ -1848,7 +1927,8 @@ export const AdminCustomer = {
 
   // GET /api/admin/customer/:customerId — single customer detail
   getByCustomerId: async (customerId) => {
-    const result = await pool.query(getCustomerByCustomerIdQuery, [customerId]);
+    const numericId = parseInt(customerId.replace(/[^0-9]/g, ''), 10) || 0;
+    const result = await pool.query(getCustomerByCustomerIdQuery, [customerId, numericId]);
     return result.rows[0] || null;
   },
 
@@ -2106,8 +2186,10 @@ export const AdminMerchant = {
 
   // GET /api/admin/merchant/:merchantId — single merchant detail
   getDetail: async (merchantId) => {
+    const numericId = parseInt(merchantId.replace(/[^0-9]/g, ''), 10) || 0;
     const result = await pool.query(getAdminMerchantDetailV2Query, [
       merchantId,
+      numericId
     ]);
     return result.rows[0] || null;
   },
@@ -2153,10 +2235,14 @@ export const AdminMerchant = {
   getAdminDashboardData: async (query) => {
     const statsResult = await pool.query(`
       SELECT 
-        (SELECT COUNT(*) FROM users WHERE role = 'merchant' AND status = 'approved') as "totalMerchants",
-        (SELECT COUNT(*) FROM users WHERE role = 'merchant_outlet' AND status = 'active') as "totalOutlets",
+        (SELECT COUNT(*) FROM users WHERE role = 'merchant' AND status IN ('active', 'approved')) as "totalMerchants",
+        (SELECT COUNT(*) FROM users WHERE role IN ('merchant', 'merchant_outlet') AND status IN ('active', 'pending', 'approved')) as "totalOutlets",
         (SELECT COALESCE(SUM(token_balance), 0) FROM users WHERE role = 'merchant') as "tokensMinted",
-        (SELECT COUNT(*) FROM users WHERE role IN ('merchant', 'merchant_outlet') AND (status = 'pending' OR status = 'Pending')) as "pendingReview"
+        (SELECT COUNT(*) FROM users WHERE role IN ('merchant', 'merchant_outlet') AND (status IN ('pending', 'Pending') OR verification_status = 'pending')) as "pendingReview",
+        (SELECT COUNT(*) FROM users WHERE role IN ('merchant', 'merchant_outlet') AND status IN ('active', 'pending', 'approved')) as "totalOutletsMonitored",
+        (SELECT COUNT(*) FROM users WHERE role IN ('merchant', 'merchant_outlet') AND status IN ('active', 'pending', 'approved') AND COALESCE(token_balance, 0) = 0) as "criticalLowStock",
+        (SELECT COUNT(*) FROM users WHERE role IN ('merchant', 'merchant_outlet') AND status IN ('active', 'pending', 'approved') AND COALESCE(token_balance, 0) > 0 AND COALESCE(token_balance, 0) < 500) as "reorderRequired",
+        (SELECT COUNT(*) FROM users WHERE role IN ('merchant', 'merchant_outlet') AND status IN ('active', 'pending', 'approved') AND COALESCE(token_balance, 0) >= 500) as "stockNormal"
     `);
 
     const listResult = await pool.query(`
@@ -2168,7 +2254,7 @@ export const AdminMerchant = {
         m.email,
         m.status,
         m.created_at,
-        (SELECT COUNT(*) FROM users mo WHERE mo.parent_id = m.id AND mo.status = 'active') AS "activeOutlets",
+        (SELECT COUNT(*) FROM users mo WHERE mo.parent_id = m.id AND mo.status IN ('active', 'pending', 'approved')) AS "activeOutlets",
         (SELECT COUNT(*) FROM transactions t WHERE (t.sender_id = m.id OR t.receiver_id = m.id) AND DATE(t.created_at) = CURRENT_DATE) AS "todaysTxns",
         (SELECT COALESCE(SUM(t.amount), 0) FROM transactions t WHERE (t.sender_id = m.id OR t.receiver_id = m.id) AND DATE(t.created_at) = CURRENT_DATE) AS "volume",
         m.token_balance AS "tokens"
@@ -2268,7 +2354,7 @@ export const AdminMerchant = {
             ELSE status
           END as status
         FROM transactions
-        WHERE receiver_id = $1 AND type = 'MINT' AND (audit_metadata->>'is_inventory_request')::BOOLEAN = true
+        WHERE (sender_id = $1 OR receiver_id = $1) AND type = 'MINT' AND (audit_metadata->>'is_inventory_request')::BOOLEAN = true
         ORDER BY created_at DESC
       `, [numericId])
     ]);
@@ -2303,7 +2389,34 @@ export const AdminMerchant = {
       VALUES ($1, $2, $3, $4, $5, $6, 'merchant_outlet', $7, 'active')
       RETURNING *
     `, [internalId, data.outletName, data.email, data.contactNumber, data.location, passwordHash, merchantId]);
-    return result.rows[0];
+    
+    const newOutlet = result.rows[0];
+
+    try {
+      await pool.query(`
+        INSERT INTO system_utilities (utility_type, reference_id, title, content, metadata)
+        VALUES ('notification', $1, $2, $3, jsonb_build_object('type', 'outlet_created', 'is_read', false))
+      `, [merchantId, 'New Outlet Created', `Outlet ${data.outletName} has been created successfully.`]);
+
+      await pool.query(`
+        INSERT INTO admin_notifications (type, message, data, sender_id, is_read)
+        VALUES ($1, $2, $3, $4, false)
+      `, ['outlet_created', `New outlet ${data.outletName} was created.`, JSON.stringify({ outletId: newOutlet.id }), merchantId]);
+
+      const { getIo } = await import("../socket.js");
+      getIo().emit("new_notification", {
+          id: Math.floor(Math.random() * 1000000),
+          type: 'outlet_created',
+          title: 'New Outlet Created',
+          message: `Outlet ${data.outletName} has been created successfully.`,
+          is_read: false,
+          created_at: new Date()
+      });
+    } catch (err) {
+      console.error("Socket emit error on outlet creation:", err);
+    }
+
+    return newOutlet;
   },
 
   reviewMinting: async (mintId, data) => {
@@ -3395,13 +3508,14 @@ export const AdminToken = {
     const { search, type, status } = filters;
     const formattedSearch = search ? `%${search}%` : null;
     const formattedType = type ? type.toLowerCase() : null;
-    const formattedStatus = status || null;
+    const formattedStatus = status === 'all' ? null : (status || null);
 
     // (Self-healing sync removed — all token data lives in the unified tokens table)
 
-    const [statsResult, listResult] = await Promise.all([
+    const [statsResult, listResult, requestsResult] = await Promise.all([
       pool.query(getAdminTokensDashboardStatsQuery),
-      pool.query(getAdminTokensListQuery, [formattedSearch, formattedType, formattedStatus])
+      pool.query(getAdminTokensListQuery, [formattedSearch, formattedType, formattedStatus]),
+      AdminTokenRequest.getAllRequests()
     ]);
 
     const stats = statsResult.rows[0];
@@ -3423,20 +3537,202 @@ export const AdminToken = {
           displayType = "Dynamic Token";
         }
 
+        let qtyNum = Number.parseFloat(row.quantity);
+        let formattedQuantity = parseInt(qtyNum).toString();
+
         return {
           ...row,
+          quantity: formattedQuantity,
           tokenUnit: 1,
           tokenType: displayType,
           tokenValue: displayValue,
           currentHolder: `${row.ownerName} (${row.ownerType})`
         };
-      })
+      }),
+      requests: requestsResult.requests,
+      requestsStats: requestsResult.stats
     };
   },
 
   getDetails: async (tokenId) => {
     const result = await pool.query(getAdminTokenDetailsQuery, [tokenId]);
-    return result.rows[0] || null;
+    return result.rows[0];
+  },
+
+  getRequests: async () => {
+    const query = `
+      SELECT 
+          t.id AS "id",
+          'TO' || t.owner_id || RIGHT(t.id::text, 4) AS "tokenId",
+          t.token_uid AS "tokenUid",
+          u.full_name AS "ownerName",
+          INITCAP(u.role) AS "ownerType",
+          t.denomination::TEXT AS "quantity",
+          t.status AS "status",
+          INITCAP(REPLACE(t.token_type, '_', ' ')) AS "tokenCategory",
+          TO_CHAR(t.created_at, 'YYYY-MM-DD HH24:MI') AS "requestDate"
+      FROM tokens t
+      JOIN users u ON u.id = t.owner_id
+      WHERE t.status = 'pending'
+      
+      UNION ALL
+      
+      SELECT 
+          t.id AS "id",
+          'REQ-' || t.id AS "tokenId",
+          'REQ-' || t.id AS "tokenUid",
+          u.full_name AS "ownerName",
+          INITCAP(u.role) AS "ownerType",
+          COALESCE(t.audit_metadata->>'quantity', t.audit_metadata->>'number_of_tokens')::TEXT AS "quantity",
+          'pending' AS "status",
+          CASE COALESCE(t.audit_metadata->>'token_type', 'dynamic')
+              WHEN 'pre_minted' THEN 'Pre-Minted'
+              WHEN 'dynamic'    THEN 'Dynamic'
+              ELSE INITCAP(COALESCE(t.audit_metadata->>'token_type', 'dynamic'))
+          END AS "tokenCategory",
+          TO_CHAR(t.created_at, 'YYYY-MM-DD HH24:MI') AS "requestDate"
+      FROM transactions t
+      JOIN users u ON u.id = COALESCE(t.sender_id, t.receiver_id)
+      WHERE t.status = 'PENDING'
+        AND t.type = 'MINT'
+        AND ((t.audit_metadata->>'is_inventory_request')::BOOLEAN = true OR (t.audit_metadata->>'is_dynamic_mint_request')::BOOLEAN = true)
+      ORDER BY "requestDate" DESC;
+    `;
+    const result = await pool.query(query);
+    return result.rows;
+  },
+
+  approveRequest: async (tokenId) => {
+    const client = await pool.connect();
+    try {
+        await client.query("BEGIN");
+        // Update token status to 'active' or 'available' based on token_type. Wait, 'available' for pre_minted, 'active' for fuel/dynamic
+        const result = await client.query(`
+            UPDATE tokens 
+            SET status = CASE 
+                WHEN token_type = 'pre_minted' THEN 'available' 
+                ELSE 'active' 
+            END,
+            updated_at = CURRENT_TIMESTAMP
+            WHERE (token_uid = $1 OR ('TO' || owner_id || RIGHT(id::text, 4)) = $1) AND status = 'pending'
+            RETURNING *
+        `, [tokenId]);
+
+        if (result.rows.length === 0) {
+            await client.query("ROLLBACK");
+            return null;
+        }
+
+        const token = result.rows[0];
+
+        // Insert notification for the user
+        await client.query(`
+            INSERT INTO admin_notifications (type, message, data, sender_id, is_read)
+            VALUES ($1, $2, $3, $4, false)
+        `, [
+            'TOKEN_APPROVED',
+            `Your token request for $${token.denomination} has been approved.`,
+            JSON.stringify({ tokenUid: token.token_uid, denomination: token.denomination }),
+            token.owner_id
+        ]);
+
+        // Insert notification for the merchant/user in system_utilities
+        await client.query(`
+            INSERT INTO system_utilities (utility_type, reference_id, title, content, metadata)
+            VALUES ('notification', $1, $2, $3, jsonb_build_object('type', 'token_approved', 'is_read', false))
+        `, [
+            token.owner_id,
+            'Token Request Approved',
+            `Your token request for $${token.denomination} has been approved.`
+        ]);
+
+        await client.query("COMMIT");
+
+        // Emit live socket event
+        try {
+            const { getIo } = await import("../socket.js");
+            getIo().emit("new_notification", {
+                id: Math.floor(Math.random() * 1000000),
+                type: 'token_approved',
+                message: `Your token request for $${token.denomination} has been approved.`,
+                created_at: new Date().toISOString(),
+                is_read: false
+            });
+        } catch (socketErr) {
+            console.error("Socket emit error on approve:", socketErr);
+        }
+
+        return token;
+    } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+    } finally {
+        client.release();
+    }
+  },
+
+  rejectRequest: async (tokenId) => {
+    const client = await pool.connect();
+    try {
+        await client.query("BEGIN");
+        const result = await client.query(`
+            UPDATE tokens 
+            SET status = 'rejected', updated_at = CURRENT_TIMESTAMP
+            WHERE (token_uid = $1 OR ('TO' || owner_id || RIGHT(id::text, 4)) = $1) AND status = 'pending'
+            RETURNING *
+        `, [tokenId]);
+
+        if (result.rows.length === 0) {
+            await client.query("ROLLBACK");
+            return null;
+        }
+
+        const token = result.rows[0];
+
+        // Insert notification for the user
+        await client.query(`
+            INSERT INTO admin_notifications (type, message, data, sender_id, is_read)
+            VALUES ($1, $2, $3, $4, false)
+        `, [
+            'TOKEN_REJECTED',
+            `Your token request for $${token.denomination} was rejected.`,
+            JSON.stringify({ tokenUid: token.token_uid, denomination: token.denomination }),
+            token.owner_id
+        ]);
+
+        // Insert notification for the merchant/user in system_utilities
+        await client.query(`
+            INSERT INTO system_utilities (utility_type, reference_id, title, content, metadata)
+            VALUES ('notification', $1, $2, $3, jsonb_build_object('type', 'token_rejected', 'is_read', false))
+        `, [
+            token.owner_id,
+            'Token Request Rejected',
+            `Your token request for $${token.denomination} was rejected.`
+        ]);
+
+        await client.query("COMMIT");
+
+        // Emit live socket event
+        try {
+            const { getIo } = await import("../socket.js");
+            getIo().emit("new_notification", {
+                id: Math.floor(Math.random() * 1000000),
+                type: 'token_rejected',
+                message: `Your token request for $${token.denomination} was rejected.`,
+                created_at: new Date().toISOString(),
+                is_read: false
+            });
+        } catch (socketErr) {
+            console.error("Socket emit error on reject:", socketErr);
+        }
+
+        return token;
+    } catch (err) {
+        await client.query("ROLLBACK");
+        throw err;
+    } finally {
+        client.release();
+    }
   },
 
   transfer: async (tokenId, recipientEmail, quantity, notes) => {
@@ -3496,6 +3792,29 @@ export const AdminToken = {
          VALUES ($1, $2, 'P2P_TRANSFER', $3, 'SUCCESS', $4::jsonb)`,
         [token.owner_id, recipient.id, quantity, JSON.stringify({ notes: notes || null, token_uid: token.token_uid })]
       );
+
+      // Add notifications
+      await client.query(`
+        INSERT INTO system_utilities (utility_type, reference_id, title, content, metadata)
+        VALUES ('notification', $1, $2, $3, jsonb_build_object('type', 'p2p_transfer_received', 'is_read', false))
+      `, [recipient.id, 'Token Received', `You have received a token transfer of $${quantity}.`]);
+
+      await client.query(`
+        INSERT INTO admin_notifications (type, message, data, sender_id, is_read)
+        VALUES ($1, $2, $3, $4, false)
+      `, ['p2p_transfer', `Token transfer of $${quantity} completed.`, JSON.stringify({ quantity, senderId: token.owner_id, receiverId: recipient.id }), token.owner_id]);
+      
+      try {
+        const { getIo } = await import("../socket.js");
+        getIo().emit("new_notification", {
+            id: Math.floor(Math.random() * 1000000),
+            type: 'p2p_transfer',
+            title: 'Token Transfer',
+            message: `Token transfer of $${quantity} completed.`,
+            is_read: false,
+            created_at: new Date()
+        });
+      } catch(e) { console.error(e); }
 
       await client.query('COMMIT');
       return { success: true, message: "Token transferred successfully" };
@@ -4672,35 +4991,17 @@ export const MerchantOutlet = {
     };
   },
 
-  addInventory: async (outletId, merchantId, amount) => {
+  requestOutletInventory: async (outletId, merchantId, amount) => {
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
 
-      const merchantRes = await client.query(
-        "SELECT token_balance FROM users WHERE id = $1 FOR UPDATE",
-        [merchantId]
+      // Verify outlet belongs to merchant
+      const outletCheck = await client.query(
+        "SELECT id FROM users WHERE id = $1 AND parent_id = $2 AND role = 'merchant_outlet'",
+        [outletId, merchantId]
       );
-      if (merchantRes.rows.length === 0) {
-        throw new Error("Merchant not found");
-      }
-
-      const balance = Number(merchantRes.rows[0].token_balance || 0);
-      if (balance < amount) {
-        throw new Error("Insufficient token balance in merchant wallet");
-      }
-
-      await client.query(
-        "UPDATE users SET token_balance = token_balance - $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
-        [amount, merchantId]
-      );
-
-      const outletRes = await client.query(
-        "UPDATE users SET token_balance = COALESCE(token_balance, 0) + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND parent_id = $3 AND role = 'merchant_outlet' RETURNING *",
-        [amount, outletId, merchantId]
-      );
-
-      if (outletRes.rows.length === 0) {
+      if (outletCheck.rows.length === 0) {
         throw new Error("Outlet not found or not owned by merchant");
       }
 
